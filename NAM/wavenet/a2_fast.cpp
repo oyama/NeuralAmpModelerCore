@@ -68,6 +68,30 @@ public:
   void process(NAM_SAMPLE** input, NAM_SAMPLE** output, int num_frames) override;
   int GetPrewarmSamples() override { return _prewarm_samples; }
 
+  // Partitioned inference: process() decomposed into stages that can be run on
+  // separate instances/cores/threads (e.g. process_input + process_layers on one,
+  // process_output on another), exchanging residual / head-accumulator / cond
+  // buffers. process() is equivalent to:
+  //   process_input(in, ., residual, cond);
+  //   process_layers(0, k, ., cond, residual, head);   // optionally split further
+  //   process_output(k, ., cond, residual, head, out);
+  // and the result is bit-identical regardless of how the layer range is split.
+
+  // Channel rechannel of the raw input: residual_out[f] = rechannel_w * in[f];
+  // cond_out = float copy of in. Stateless (no ring touched).
+  void process_input(const float* in, int num_frames, float* residual_out, float* cond_out) const;
+
+  // Run layers [begin, end) (end < kNumLayers; the final layer + head are
+  // process_output's job). residual_io: residual at `begin` in, at `end` out.
+  // head_io: head accumulator (Channels * num_frames). begin==0 initializes it;
+  // begin>0 accumulates on top of the incoming value.
+  void process_layers(int begin, int end, int num_frames, const float* cond, float* residual_io, float* head_io);
+
+  // Run layers [begin, kNumLayers) then the head conv -> output. head_in is the
+  // head accumulator from layers [0, begin).
+  void process_output(int begin, int num_frames, const float* cond, const float* residual_in, const float* head_in,
+                      float* out);
+
 protected:
   void SetMaxBufferSize(int maxBufferSize) override;
 
@@ -152,6 +176,11 @@ private:
   void _ring_write(Layer& L, int num_frames);
   void _layer_forward(int layer_idx, const float* cond, int num_frames, bool is_first, bool is_last, int head_wp);
   void _head_forward(float* output, int num_frames);
+
+  // Reserve this block's head-history window (rewinding the ring if needed) and
+  // return its start column; _head_window_commit advances the write position.
+  int _head_window(int num_frames);
+  void _head_window_commit(int head_wp, int num_frames);
 
   // Compile-time-specialized per-layer kernel. KernelSize is lifted to a
   // template parameter so clang can fully unroll the tap loop and schedule
@@ -806,6 +835,109 @@ void A2FastModel<Channels>::process(NAM_SAMPLE** input, NAM_SAMPLE** output, int
 }
 
 // -----------------------------------------------------------------------------
+// Partitioned inference stages (see method comments in the class body).
+// -----------------------------------------------------------------------------
+template <int Channels>
+int A2FastModel<Channels>::_head_window(int num_frames)
+{
+  const int head_keep = kHeadKernelSize - 1;
+  #if NAM_A2_RING_MODE == 1
+  const int head_cap = _head_pow2_size;
+  #else
+  const int head_cap = _head_history_cols;
+  #endif
+  if (_head_write_pos + num_frames > head_cap)
+  {
+    std::memmove(_head_history.data(),
+                 _head_history.data() + static_cast<size_t>(_head_write_pos - head_keep) * Channels,
+                 static_cast<size_t>(head_keep) * Channels * sizeof(float));
+    _head_write_pos = head_keep;
+  }
+  return _head_write_pos;
+}
+
+template <int Channels>
+void A2FastModel<Channels>::_head_window_commit(int head_wp, int num_frames)
+{
+  #if NAM_A2_RING_MODE == 1
+  _head_write_pos = (head_wp + num_frames) & _head_pow2_mask;
+  #else
+  _head_write_pos = head_wp + num_frames;
+  #endif
+}
+
+template <int Channels>
+void A2FastModel<Channels>::process_input(const float* in, int num_frames, float* residual_out, float* cond_out) const
+{
+  for (int f = 0; f < num_frames; f++)
+  {
+    const float x = in[f];
+    cond_out[f] = x;
+    float* r = &residual_out[static_cast<size_t>(f) * Channels];
+    for (int c = 0; c < Channels; c++)
+      r[c] = _rechannel_w[c] * x;
+  }
+}
+
+template <int Channels>
+void A2FastModel<Channels>::process_layers(int begin, int end, int num_frames, const float* cond, float* residual_io,
+                                           float* head_io)
+{
+  if (num_frames > GetMaxBufferSize())
+    SetMaxBufferSize(num_frames);
+
+  std::memcpy(_cond.data(), cond, static_cast<size_t>(num_frames) * sizeof(float));
+  std::memcpy(_layer_in.data(), residual_io, static_cast<size_t>(Channels) * num_frames * sizeof(float));
+
+  const int head_wp = _head_window(num_frames);
+
+  // Seed the ring with the running head sum from earlier layers so this segment
+  // accumulates on top. For begin==0 the first layer's '=' write initializes it.
+  if (begin > 0)
+    for (int f = 0; f < num_frames; f++)
+      for (int c = 0; c < Channels; c++)
+        _head_history[static_cast<size_t>(head_wp + f) * Channels + c] = head_io[static_cast<size_t>(f) * Channels + c];
+
+  for (int li = begin; li < end; li++)
+    _layer_forward(li, _cond.data(), num_frames, /*is_first=*/li == 0, /*is_last=*/li == kNumLayers - 1, head_wp);
+
+  _head_window_commit(head_wp, num_frames);
+
+  std::memcpy(residual_io, _layer_in.data(), static_cast<size_t>(Channels) * num_frames * sizeof(float));
+  for (int f = 0; f < num_frames; f++)
+    for (int c = 0; c < Channels; c++)
+      head_io[static_cast<size_t>(f) * Channels + c] = _head_history[static_cast<size_t>(head_wp + f) * Channels + c];
+}
+
+template <int Channels>
+void A2FastModel<Channels>::process_output(int begin, int num_frames, const float* cond, const float* residual_in,
+                                           const float* head_in, float* out)
+{
+  if (num_frames > GetMaxBufferSize())
+    SetMaxBufferSize(num_frames);
+
+  std::memcpy(_cond.data(), cond, static_cast<size_t>(num_frames) * sizeof(float));
+  std::memcpy(_layer_in.data(), residual_in, static_cast<size_t>(Channels) * num_frames * sizeof(float));
+
+  const int head_wp = _head_window(num_frames);
+
+  // Seed with the head sum from layers [0, begin); the tail layers accumulate on
+  // top, then the head conv reads the full per-block sum (plus its time history).
+  if (begin > 0)
+    for (int f = 0; f < num_frames; f++)
+      for (int c = 0; c < Channels; c++)
+        _head_history[static_cast<size_t>(head_wp + f) * Channels + c] = head_in[static_cast<size_t>(f) * Channels + c];
+
+  for (int li = begin; li < kNumLayers; li++)
+    _layer_forward(li, _cond.data(), num_frames, /*is_first=*/li == 0, /*is_last=*/li == kNumLayers - 1, head_wp);
+
+  _head_window_commit(head_wp, num_frames);
+
+  _head_forward(_head_out.data(), num_frames);
+  std::memcpy(out, _head_out.data(), static_cast<size_t>(num_frames) * sizeof(float));
+}
+
+// -----------------------------------------------------------------------------
 // A2FastConfig — wraps the constructed DSP behind the ModelConfig interface.
 // -----------------------------------------------------------------------------
 struct A2FastConfig : public ModelConfig
@@ -1013,6 +1145,62 @@ std::unique_ptr<ModelConfig> create_a2_fast_config(const nlohmann::json& config,
   auto out = std::make_unique<A2FastConfig>();
   out->channels = ch;
   return out;
+}
+
+// -----------------------------------------------------------------------------
+// Partitioned-inference handle API (Channels=3 nano). Each handle is one
+// A2FastModel<3>; build N of them from the same weights and run a contiguous
+// layer range on each (e.g. on separate cores), exchanging residual / head /
+// cond buffers. See a2_fast.h and process_partitioned() below.
+// -----------------------------------------------------------------------------
+void* partition_create(const std::vector<float>& weights, double sampleRate, int maxBufferSize)
+{
+  auto* m = new A2FastModel<3>(weights, sampleRate);
+  m->Reset(sampleRate, maxBufferSize);
+  return m;
+}
+
+void partition_destroy(void* handle)
+{
+  delete static_cast<A2FastModel<3>*>(handle);
+}
+
+void partition_input(void* handle, const float* in, int num_frames, float* residual_out, float* cond_out)
+{
+  static_cast<A2FastModel<3>*>(handle)->process_input(in, num_frames, residual_out, cond_out);
+}
+
+void partition_layers(void* handle, int begin, int end, int num_frames, const float* cond, float* residual_io,
+                      float* head_io)
+{
+  static_cast<A2FastModel<3>*>(handle)->process_layers(begin, end, num_frames, cond, residual_io, head_io);
+}
+
+void partition_output(void* handle, int begin, int num_frames, const float* cond, const float* residual_in,
+                      const float* head_in, float* out)
+{
+  static_cast<A2FastModel<3>*>(handle)->process_output(begin, num_frames, cond, residual_in, head_in, out);
+}
+
+void process_partitioned(const std::vector<void*>& segments, const std::vector<int>& boundaries, const float* in,
+                         float* out, int num_frames)
+{
+  // segments.size() == boundaries.size() + 1; boundaries strictly ascending in (0, kNumLayers).
+  const int channels = 3;
+  std::vector<float> residual(static_cast<size_t>(channels) * num_frames);
+  std::vector<float> head(static_cast<size_t>(channels) * num_frames);
+  std::vector<float> cond(num_frames);
+
+  partition_input(segments.front(), in, num_frames, residual.data(), cond.data());
+
+  const int k = static_cast<int>(boundaries.size());
+  int begin = 0;
+  for (int i = 0; i < k; i++)
+  {
+    partition_layers(segments[i], begin, boundaries[i], num_frames, cond.data(), residual.data(), head.data());
+    begin = boundaries[i];
+  }
+  partition_output(segments[k], begin, num_frames, cond.data(), residual.data(), head.data(), out);
 }
 
 } // namespace a2_fast

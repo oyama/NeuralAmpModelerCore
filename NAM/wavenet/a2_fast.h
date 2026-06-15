@@ -16,6 +16,7 @@
 
   #include <array>
   #include <memory>
+  #include <vector>
 
   #include "../model_config.h"
   #include "json.hpp"
@@ -51,6 +52,34 @@ bool is_a2_shape(const nlohmann::json& config, int* channels);
 /// \brief Build a ModelConfig that instantiates the A2 fast path.
 /// \pre is_a2_shape(config, ...) returned true.
 std::unique_ptr<ModelConfig> create_a2_fast_config(const nlohmann::json& config, double sampleRate);
+
+// --- Partitioned inference (Channels=3 nano) ---------------------------------
+// Lets a model's layer stack be split across instances/cores/threads. process()
+// is left untouched; these are additive. A handle is one A2FastModel<3>; build N
+// from the same weights and run a contiguous layer range on each, passing the
+// residual / head-accumulator / cond buffers between them. Caller-owned buffer
+// sizes (floats): residual, head = 3 * num_frames; cond, out = num_frames.
+
+/// \brief Create a partition handle (one A2FastModel<3>) and Reset it.
+void* partition_create(const std::vector<float>& weights, double sampleRate, int maxBufferSize);
+/// \brief Destroy a handle from partition_create.
+void partition_destroy(void* handle);
+/// \brief Chain head: rechannel the raw input into residual_out + cond_out.
+void partition_input(void* handle, const float* in, int num_frames, float* residual_out, float* cond_out);
+/// \brief Run layers [begin, end) (end < kNumLayers); accumulate head into head_io,
+///        advance residual_io.
+void partition_layers(void* handle, int begin, int end, int num_frames, const float* cond, float* residual_io,
+                      float* head_io);
+/// \brief Chain tail: run layers [begin, kNumLayers) then the head conv into out.
+void partition_output(void* handle, int begin, int num_frames, const float* cond, const float* residual_in,
+                      const float* head_in, float* out);
+
+/// \brief Single-threaded reference: split the layers at `boundaries` across
+///        `segments` handles (segments.size() == boundaries.size()+1) and run them
+///        in order. Bit-identical to one model's process(); mirror it across
+///        cores/threads for parallel inference.
+void process_partitioned(const std::vector<void*>& segments, const std::vector<int>& boundaries, const float* in,
+                         float* out, int num_frames);
 
 } // namespace a2_fast
 } // namespace wavenet

@@ -71,8 +71,10 @@ private:
     std::shared_ptr<DSP> model;
     std::vector<int> channels;
   };
-#ifdef _LIBCPP_VERSION
-  /// Staged model; synchronized via deprecated std::atomic_* overloads for shared_ptr only.
+#if defined(_LIBCPP_VERSION) || defined(NAM_SHARED_PTR_ATOMIC_FREE_FUNCS)
+  // Neither libc++ (_LIBCPP_VERSION) nor bare-metal libstdc++
+  // (NAM_SHARED_PTR_ATOMIC_FREE_FUNCS) provides std::atomic<std::shared_ptr<>>;
+  // synchronize via the deprecated std::atomic_* overloads on a plain shared_ptr.
   std::shared_ptr<StagedSlimModel> _pending_staged;
 #else
   std::atomic<std::shared_ptr<StagedSlimModel>> _pending_staged;
